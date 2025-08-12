@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>WebRTC + Diart Speaker Diarization</title>
+    <style>
+        body {
+            font-family: sans-serif;
+            background-color: #f0f2f5;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 100vh;
+            margin: 0;
+            padding: 20px;
+            box-sizing: border-box;
+        }
+        .container {
+            max-width: 800px;
+            width: 100%;
+            background: #ffffff;
+            border-radius: 12px;
+            padding: 30px;
+            box-shadow: 0 4px 20px rgba(0,0,0,0.08);
+        }
+        .header { text-align: center; margin-bottom: 30px; }
+        h1 { font-size: 2rem; color: #333; }
+        .status-card {
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            padding: 20px;
+            margin-bottom: 20px;
+            text-align: center;
+            transition: all 0.3s ease;
+        }
+        .status-card.disconnected { border-left: 5px solid #ffc107; background-color: #fff8e1; }
+        .status-card.connecting { border-left: 5px solid #17a2b8; background-color: #e0f7fa; }
+        .status-card.connected { border-left: 5px solid #28a745; background-color: #e8f5e9; }
+        .status-card.failed { border-left: 5px solid #dc3545; background-color: #fce4e4; }
+        .status-text { font-size: 1.2rem; font-weight: 600; margin-bottom: 5px; }
+        .status-details { font-size: 0.9rem; color: #666; }
+        .controls { display: flex; justify-content: center; gap: 15px; margin-bottom: 30px; }
+        .btn {
+            padding: 12px 25px;
+            font-size: 16px;
+            border: none;
+            border-radius: 8px;
+            cursor: pointer;
+            transition: background-color 0.2s ease;
+        }
+        .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+        .btn-start { background-color: #28a745; color: white; }
+        .btn-start:not(:disabled):hover { background-color: #218838; }
+        .btn-stop { background-color: #dc3545; color: white; }
+        .btn-stop:not(:disabled):hover { background-color: #c82333; }
+        .logs-container { background: #2d333b; color: #cdd9e5; border-radius: 8px; overflow: hidden; }
+        .logs-header {
+            background: #373e47;
+            padding: 10px 15px;
+            font-weight: 600;
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+        }
+        .clear-logs {
+            background: #6c757d;
+            color: white;
+            border: none;
+            padding: 5px 10px;
+            border-radius: 5px;
+            cursor: pointer;
+        }
+        .logs { height: 200px; overflow-y: auto; padding: 15px; font-family: monospace; font-size: 13px; }
+        .log-entry.error { color: #f85149; }
+        .log-entry.success { color: #56d364; }
+        .log-entry.warning { color: #e3b341; }
+        .log-entry.speaker { color: #82aaff; font-weight: bold; } /* Style for speaker updates */
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="header">
+            <h1>🎙️ Speaker Diarization Client</h1>
+        </div>
+        
+        <div id="status" class="status-card disconnected">
+            <div class="status-text">Status: Disconnected</div>
+            <div class="status-details">Ready to start streaming</div>
+        </div>
+        
+        <div class="controls">
+            <button id="startBtn" class="btn btn-start">Start Streaming</button>
+            <button id="stopBtn" class="btn btn-stop" disabled>Stop Streaming</button>
+        </div>
+        
+        <div class="logs-container">
+            <div class="logs-header">
+                <span>System Logs & Live Diarization</span>
+                <button id="clearLogs" class="clear-logs">Clear</button>
+            </div>
+            <div class="logs" id="logs"></div>
+        </div>
+    </div>
+
+    <script>
+        class AudioStreamer {
+            constructor() {
+                this.pc = null;
+                this.localStream = null;
+                this.ws = null; // WebSocket instance
+                this.serverUrl = 'http://localhost:8080';
+                this.isStreaming = false;
+
+                // UI elements
+                this.statusEl = document.getElementById('status');
+                this.startBtn = document.getElementById('startBtn');
+                this.stopBtn = document.getElementById('stopBtn');
+                this.logsEl = document.getElementById('logs');
+                this.clearLogsBtn = document.getElementById('clearLogs');
+
+                this.setupEventListeners();
+                this.log(`System initialized. Server URL set to: ${this.serverUrl}`);
+            }
+
+            setupEventListeners() {
+                this.startBtn.addEventListener('click', () => this.start());
+                this.stopBtn.addEventListener('click', () => this.stop());
+                this.clearLogsBtn.addEventListener('click', () => this.clearLogs());
+                window.addEventListener('beforeunload', () => {
+                    if (this.isStreaming) this.stop();
+                });
+            }
+
+            log(message, type = 'info') {
+                const timestamp = new Date().toLocaleTimeString();
+                const logEntry = document.createElement('div');
+                logEntry.className = `log-entry ${type}`;
+                logEntry.innerHTML = `<span>[${timestamp}]</span> ${message}`;
+                this.logsEl.appendChild(logEntry);
+                this.logsEl.scrollTop = this.logsEl.scrollHeight;
+            }
+
+            clearLogs() {
+                this.logsEl.innerHTML = '';
+                this.log('Logs cleared');
+            }
+
+            updateStatus(state, details = '') {
+                const map = {
+                    disconnected: { text: 'Disconnected', detail: 'Ready to start streaming' },
+                    connecting: { text: 'Connecting...', detail: 'Establishing WebRTC connection...' },
+                    connected: { text: 'Connected', detail: 'Streaming audio and listening for updates...' },
+                    failed: { text: 'Connection Failed', detail: 'Could not connect. Check server & logs.' },
+                    closed: { text: 'Disconnected', detail: 'Connection was closed' }
+                };
+                this.statusEl.querySelector('.status-text').textContent = `Status: ${map[state]?.text || 'Unknown'}`;
+                this.statusEl.querySelector('.status-details').textContent = details || map[state]?.detail || '';
+                this.statusEl.className = `status-card ${state}`;
+            }
+
+            connectWebSocket() {
+                const wsUrl = this.serverUrl.replace(/^http/, 'ws') + '/ws';
+                this.log(`🔌 Connecting to WebSocket at ${wsUrl}`);
+                this.ws = new WebSocket(wsUrl);
+
+                this.ws.onopen = () => {
+                    this.log('✅ WebSocket connection established.', 'success');
+                };
+
+                this.ws.onmessage = (event) => {
+                    const data = JSON.parse(event.data);
+                    if (data.type === 'diarization') {
+                        this.log(`🗣️ ${data.speaker} is speaking`, 'speaker');
+                    }
+                };
+
+                this.ws.onclose = () => {
+                    this.log('🔌 WebSocket connection closed.', 'warning');
+                };
+
+                this.ws.onerror = (error) => {
+                    this.log('❌ WebSocket error. See console for details.', 'error');
+                    console.error('WebSocket Error:', error);
+                };
+            }
+
+            async start() {
+                if (this.isStreaming) return;
+                
+                try {
+                    this.log('🚀 Starting audio stream...');
+                    this.updateStatus('connecting');
+                    this.startBtn.disabled = true;
+
+                    this.connectWebSocket(); // <-- Connect WebSocket
+
+                    const constraints = { audio: { echoCancellation: true, noiseSuppression: true, sampleRate: 16000, channelCount: 1 }, video: false };
+                    this.log('🎤 Requesting microphone access...');
+                    this.localStream = await navigator.mediaDevices.getUserMedia(constraints);
+                    this.log('✅ Microphone access granted.', 'success');
+                    
+                    this.pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+
+                    this.pc.onconnectionstatechange = () => {
+                        this.log(`🔗 WebRTC Connection state: ${this.pc.connectionState}`);
+                        this.updateStatus(this.pc.connectionState);
+                        if (this.pc.connectionState === 'connected') {
+                            this.stopBtn.disabled = false;
+                        } else if (['disconnected', 'failed', 'closed'].includes(this.pc.connectionState)) {
+                            this.cleanup();
+                        }
+                    };
+
+                    this.localStream.getTracks().forEach(track => this.pc.addTrack(track, this.localStream));
+
+                    const offer = await this.pc.createOffer();
+                    await this.pc.setLocalDescription(offer);
+
+                    const response = await fetch(`${this.serverUrl}/offer`, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ sdp: offer.sdp, type: offer.type })
+                    });
+
+                    if (!response.ok) throw new Error(`Server error ${response.status}`);
+                    
+                    const answer = await response.json();
+                    await this.pc.setRemoteDescription(new RTCSessionDescription(answer));
+                    
+                    this.isStreaming = true;
+                    this.log('🤝 WebRTC handshake complete.', 'success');
+
+                } catch (error) {
+                    this.log(`❌ Error starting stream: ${error.message}`, 'error');
+                    this.updateStatus('failed', error.message);
+                    this.cleanup();
+                }
+            }
+
+            cleanup() {
+                if (this.ws) {
+                    this.ws.close();
+                    this.ws = null;
+                }
+                if (this.pc) {
+                    this.pc.close();
+                    this.pc = null;
+                }
+                if (this.localStream) {
+                    this.localStream.getTracks().forEach(track => track.stop());
+                    this.localStream = null;
+                }
+                
+                this.isStreaming = false;
+                this.updateStatus('disconnected');
+                this.startBtn.disabled = false;
+                this.stopBtn.disabled = true;
+                this.log('✅ Stream stopped and resources cleaned up.');
+            }
+            
+            async stop() {
+                 if (!this.isStreaming) return;
+                 this.log('🛑 Stopping audio stream...');
+                 this.cleanup(); // cleanup now handles closing WS and PC
+            }
+        }
+
+        document.addEventListener('DOMContentLoaded', () => {
+            if (!navigator.mediaDevices || !window.RTCPeerConnection) {
+                 document.body.innerHTML = `<div class="container"><div class="status-card failed"><div class="status-text">❌ Browser Not Supported</div></div></div>`;
+                return;
+            }
+            new AudioStreamer();
+        });
+    </script>
+</body>
+</html>
